@@ -54,16 +54,18 @@ spelled exactly as the file spells them. That is why a match opened from these f
 | `7.parquet` | `items` | every item purchase, sale and ability upgrade, with the purchase's `userid` resolved to a seat | on change |
 | `8.parquet` | `fow` | the game's own minimap feed per team: what one side could see, per enemy hero | 1 s |
 | `9.parquet` | `deaths` | the kill feed: victim, killer, assisters, headshot | per death |
+| `10.parquet` | `result` | who won, and each side's score | one row per side |
+| `11.parquet` | `ziplines` | zipline node ownership over time — which lane a side held | 1 s |
 
 Families `0`–`4` are the same five queries the deadlock-api demo job runs, recomputed locally with the same schema.
-`5`–`9` exist only in this local parse — the provider has no route for them.
+`5`–`11` exist only in this local parse — the provider has no route for them.
 
 **On troopers:** `minions` is the accurate one — a row per body per second, straight out of the entity stream. The
 `creeps`/`creepsBoss`/`creepCells` families are aggregates of the same thing (a centroid per side per 30 s bucket,
 199 rows a match) and exist because a heat map wants a mean, not 68 000 dots. If you want individual troopers, use
 `5.parquet` and ignore `0`, `1`, `4`.
 
-Measured on one real match (154 432 237, 309 MiB, 127 662 ticks, 33 minutes): **108 380 rows, 2 089 650 B, 4.8 s,
+Measured on one real match (154 432 237, 309 MiB, 127 662 ticks, 33 minutes): **112 367 rows / 2 129 603 B, 5.2 s,
 peak RSS 345 MiB.** The output is deterministic and byte-identical across platforms.
 
 ## Is it right?
@@ -72,6 +74,8 @@ The artifacts are checked against the game's own post-game screen, not against t
 
 - **scoreboard** vs the game's board: 132 comparisons, 0 failures on two matches (seat, side, hero, lane, kills,
   deaths, assists, level, net worth, last hits, denies, and the team kill totals);
+- **winner**: agrees with the game's own document (`winning_team`), and the score is carried from `CCItadelTeam.m_iScore`
+  although that mode's document publishes `team_score: []`, so the tool prints that the number stands unverified;
 - **build** vs the same board: 185 purchases and 59 sales compared, none invented;
 - **kill feed**: 122 comparisons, 0 failures.
 
@@ -83,10 +87,9 @@ Two traps this file encodes, worth knowing before you read a coordinate:
 2. **A structure's published position and the cables it stands beside are in different frames** in the map asset, by
    the same shift — so do not assume one correction fits every table.
 
-## Not in v0.1
+## Not in v0.2
 
 - **Damage** (`k_EUserMsg_Damage`, ~62 000 events a match) — being written now; not shipped.
-- **Winner and team score** — being written now; not shipped.
 - **A `--raw` export** (every decoded table as CSV/JSON, for people who want to explore rather than plot) — not
   written. Say if you want it; the decode is already there, it is a writer.
 

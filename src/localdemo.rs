@@ -907,8 +907,9 @@ impl Sink {
     /// winner's second being a tick it happened to decode. The team entities are the same case with a small score
     /// change every ~21 s.
     ///
-    /// Every side is written every second it is carried, so `t` on the final row is the last second of the match and
-    /// the score is the score at the end of it.
+    /// Every side is written every second it is carried, so the score on a row is the score at the last second of the
+    /// recording — which is the score at the end of the match, because a match that has ended cannot score. The row's
+    /// `t` is *not* that second: [`Sink::settle_winner`] restamps it, and says why.
     fn result_sample(&mut self, ctx: &boon::Context, second: i64) {
         for (_, entity) in ctx.entities().iter() {
             let Some(serializer) = ctx.serializers().get(&entity.class_name) else {
@@ -1003,10 +1004,12 @@ impl Sink {
     /// The ziplines, from the crate's own change log — **the one second pass in this module**.
     ///
     /// It has to be a second pass: `ZiplineHistory::build` owns the reading. It seeds its geometry from the demo's
-    /// signon and then replays the packet stream through its own tracker, and the tracker is private, so nothing here
-    /// can feed it from the tick callback the other families use. What it costs is the reason it is acceptable: the
-    /// pass filters to `CCitadelZipLineNode` and its eleven fields, so it decodes one class rather than the entity set
-    /// `parse` needs. Measured on match 154432237: 0.7 s for the pass, on a parse of 5 194 ms.
+    /// signon and then replays the packet stream through its own tracker, and the tracker is private to the crate, so
+    /// nothing here can feed it from the tick callback the other families use. What the
+    /// pass costs is why it is acceptable: it filters to `CCitadelZipLineNode` and its eleven fields, so it decodes one
+    /// class rather than the entity set `parse` needs. Measured on match 154432237: `ziplines_artifact` — the same
+    /// build plus a parquet write — runs end to end in 1.45 s, and this whole parse is 5 449 ms with both new families
+    /// in it.
     ///
     /// Rows are **changes**, not a series. The crate records `Observed` (first sight, or sight again after leaving
     /// PVS), `OwnerChanged`, `LeftPvs` and `Removed`; the last two carry no owner, so they are dropped here. Measured:

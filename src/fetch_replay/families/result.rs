@@ -13,8 +13,9 @@
 //!
 //! # The score is the half that cannot be checked
 //!
-//! `match_info.team_score` is `[]` on every normal match on this machine (44 documents read: mode 1 gives an empty
-//! list) and non-empty only for street brawl (mode 4), where it is rounds won — `[3, 2]`, `[0, 3]`. The street-brawl
+//! `match_info.team_score` is `[]` on every **mode 1** match this machine holds and non-empty only for street brawl
+//! (**mode 4**), where it is rounds won — `[3, 2]`, `[0, 3]`. Counted over the 49 documents in
+//! `~/.local/share/poststats-local/matches/`: 38 of mode 1 carry `[]`, 11 of mode 4 carry two numbers. The street-brawl
 //! number is `CCitadelTeam.m_nStreetBrawlScore`, which is 0 for this whole match because this is not one. So `score`
 //! here is the replay's own `m_iScore` with no document value to verify it against, and the honest statement is what
 //! the replay shows: monotone over the match, and ahead for the side the two winner sources name.

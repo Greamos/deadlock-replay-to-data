@@ -2,7 +2,7 @@
 setlocal EnableExtensions EnableDelayedExpansion
 rem ------------------------------------------------------------------------------------------------------------------
 rem  2D-POSTSTATS  replay -> data
-rem  One Deadlock replay file in, ten parquet artifacts + demo.json out. No install, no network, no helper.
+rem  One Deadlock replay file in, thirteen parquet artifacts + demo.json out. No install, no network, no helper.
 rem
 rem  Three ways to use it:
 rem    drag a .dem file onto this .cmd
@@ -20,6 +20,18 @@ set "HERE=%~dp0"
 set "EXE=%HERE%localdemo.exe"
 set "DEMO=%~1"
 set "OUT=%~2"
+rem  The full dump is optional and off by default: `raw` writes every observation and event the parse sees,
+rem  `all` adds every field of every entity of every class (65.7 million rows on a 33-minute match, ~290 MB,
+rem  and a second pass over the file). Both are word arguments, not flags, because `%~3` is where a third
+rem  positional argument lands on this wrapper.
+set "DUMP=%~3"
+set "RAWF="
+if /i "%DUMP%"=="raw" set "RAWF=--raw"
+if /i "%DUMP%"=="all" set "RAWF=--raw=all"
+if defined DUMP if not defined RAWF (
+  echo [x] "%DUMP%" is not a dump this tool has: it is `raw` or `all`, or leave it out.
+  goto :fail
+)
 if not defined OUT if defined POSTSTATS_OUT set "OUT=%POSTSTATS_OUT%"
 if not defined OUT set "OUT=%LOCALAPPDATA%\2d-poststats\out"
 rem A path that ends in a backslash would eat the closing quote on its way into the program's argv: `D:\` -> `D:\.`
@@ -37,7 +49,7 @@ if not defined DEMO call :find_demo
 if not defined DEMO (
   echo  2D-POSTSTATS  replay -^> data
   echo.
-  echo  Usage: replay-to-data.cmd "path\to\match.dem" ["path\to\output folder"]
+  echo  Usage: replay-to-data.cmd "path\to\match.dem" ["path\to\output folder"] [raw^|all]
   echo         or drag a .dem file onto replay-to-data.cmd
   echo.
   echo  A replay from the game: Watch -^> the match -^> Download Replay. It lands in
@@ -70,8 +82,9 @@ if not exist "%OUT%" mkdir "%OUT%" 2>nul
 echo  2D-POSTSTATS  replay -^> data
 echo    replay : "%DEMO%"
 echo    output : "%OUT%"
+if defined RAWF echo    dump   : %RAWF%
 echo.
-"%EXE%" "%DEMO%" "%OUTARG%"
+"%EXE%" "%DEMO%" "%OUTARG%" %RAWF%
 if errorlevel 1 goto :runfail
 
 rem The newest folder under the output root is this run's: the program names it after the match id in the file name.

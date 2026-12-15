@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use poststats_local::localdemo;
+use poststats_local::localdemo::{self, RawMode};
 
 /// Peak resident set in KiB, from `/proc` — where there is no `/proc` this is `None` rather than a 0, because a
 /// `0.0 MiB` printed by a Windows build reads like a measurement and is not one.
@@ -25,31 +25,37 @@ fn peak_kib() -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
-/* `--raw` (or `--all`) writes the full-data dump beside the families: every entity observation the pass sees, in chunks,
-   under `<out>/<match>/raw/`. It is OFF by default and the default output is byte-identical without it.
-   An accepted spelling is `--raw=full`; there is no `minimal` mode yet and asking for one is an error rather than a
-   silent fallback, because a flag that quietly does something else is worse than one that says it does not exist. */
-fn wants_raw(args: &[String]) -> anyhow::Result<bool> {
-    let mut raw = false;
+/* `--raw` writes the full-data dump beside the families — every entity observation the pass sees plus the event
+   streams, in chunks, under `<out>/<match>/raw/` — and `--raw=all` adds a second pass that writes every field of every
+   entity of every class (`fields-*.parquet`, with `field_names.json` beside it). Both are OFF by default and the default
+   output is byte-identical without them.
+   The accepted spellings are `--raw`, `--all`, `--raw=obs` and `--raw=all` (also `--all=fields`); there is no `minimal`
+   mode and asking for one is an error rather than a silent fallback, because a flag that quietly does something else is
+   worse than one that says it does not exist. */
+fn wants_raw(args: &[String]) -> anyhow::Result<Option<RawMode>> {
+    let mut mode = None;
     for a in args {
         match a.as_str() {
-            "--raw" | "--all" | "--raw=full" | "--raw" => raw = true,
+            "--raw" | "--raw=obs" | "--raw=full" => mode = Some(RawMode::Observations),
+            "--all" | "--raw=all" | "--all=fields" => mode = Some(RawMode::AllFields),
             other if other.starts_with("--") => {
-                anyhow::bail!("unknown flag {other}; usage: localdemo <demo.dem> [out-dir] [--raw]")
+                anyhow::bail!(
+                    "unknown flag {other}; usage: localdemo <demo.dem> [out-dir] [--raw | --raw=all]"
+                )
             }
             _ => {}
         }
     }
-    Ok(raw)
+    Ok(mode)
 }
 
 fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let raw = wants_raw(&argv)?;
+    let mode = wants_raw(&argv)?;
     let mut args = argv.iter().filter(|a| !a.starts_with("--"));
     let demo = args
         .next()
-        .ok_or_else(|| anyhow::anyhow!("usage: localdemo <demo.dem> [out-dir] [--raw]"))?;
+        .ok_or_else(|| anyhow::anyhow!("usage: localdemo <demo.dem> [out-dir] [--raw | --raw=all]"))?;
     let out = args.next().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp/demonline/out"));
     let demo = PathBuf::from(demo);
     let mid = localdemo::match_id(&demo);
@@ -76,7 +82,7 @@ fn main() -> anyhow::Result<()> {
     );
 
     let started = Instant::now();
-    let raw_dir = if raw { Some(dir.join("raw")) } else { None };
+    let raw_dir = mode.map(|mode| (dir.join("raw"), mode));
     let (written, sink) = localdemo::write_out_raw(&demo, mid, &dir, raw_dir)?;
     // The index the page reads. The cache writes this document as `index.json`; a directory outside it keeps
     // the same bytes under the name the fetch path uses, `demo.json`. The replay's own names travel in it, which is
@@ -114,6 +120,27 @@ fn main() -> anyhow::Result<()> {
         "observations {} ({} carried no position)",
         sink.observations, sink.without_position
     );
+    // The dump, in the same table's terms: how many rows and bytes went to disk for what the flag added, and — for
+    // `--raw=all` — how many classes and field values it found. A number here is the only way to know the flag did
+    // anything at all, since its product is files rather than a family.
+    if let Some(raw) = sink.raw.as_ref() {
+        println!(
+            "raw obs      {} rows in {} chunks, {} B",
+            raw.rows(),
+            raw.chunks(),
+            raw.bytes()
+        );
+        if raw.wants_fields() {
+            println!(
+                "raw fields   {} rows in {} chunks, {} B, {} classes, {} unnamed",
+                raw.field_rows(),
+                raw.field_chunks(),
+                raw.field_bytes(),
+                raw.field_classes(),
+                raw.unnamed()
+            );
+        }
+    }
     println!("elapsed      {} ms", total.as_millis());
     match peak_kib() {
         Some(kib) => println!("peak rss     {:.1} MiB", kib as f64 / 1024.0),

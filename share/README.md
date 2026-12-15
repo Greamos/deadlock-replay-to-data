@@ -1,8 +1,9 @@
 # replay → data — one Deadlock replay in, compact data out
 
-`localdemo.exe` parses one Deadlock replay file (`.dem`) and writes ten parquet artifacts plus a `demo.json`
-index: about **2 MB out of a 309 MiB replay, in about 6 seconds**. It runs offline, needs no install, and talks
-to nothing.
+`localdemo.exe` parses one Deadlock replay file (`.dem`) and writes thirteen parquet artifacts plus a `demo.json`
+index: about **2.1 MB out of a 309 MiB replay, in about 5 seconds**. It runs offline, needs no install, and talks
+to nothing. Two flags extend that: `--raw` writes every observation and every event the parse sees, and `--raw=all`
+writes **every field of every entity of every class** in the match — 65.7 million rows of it.
 
 Two files are enough: **`replay-to-data.cmd`** and **`localdemo.exe`** (both in this folder).
 
@@ -75,19 +76,36 @@ these files needs no provider lookup for a name. The parquet files are each one 
 | 5 | `minions` | every minion, unfiltered: `t` seconds, entity `idx`, `team`, `x`, `y` |
 | 6 | `board` | the scoreboard, one row per player slot per sampled second: `team`, `hero`, `lane`, `level`, `hp`/`hp_max`, `gold`, `net`, `ap`, `kills`/`deaths`/`assists`, `last_hits`/`denies`, damage, healing, `x`, `y` (29 columns) |
 | 7 | `items` | one row per item purchase and ability upgrade, with the purchase's `userid` resolved to a seat |
-| 8 | `fow` | fog of war, one row per hero per 2 s: the seeing `team`, position, and a `vis` flag |
+| 8 | `fow` | fog of war, one row per hero per second: the seeing `team`, position, and a `vis` flag |
+| 9 | `deaths` | the kill feed: victim, killer, assisters, headshot |
+| 10 | `result` | who won and each side's score — two rows, no time axis (`s: 0`) |
+| 11 | `ziplines` | zipline node ownership over time: which side held which lane |
+| 12 | `heroDamage` | damage dealt and taken per player, per source ability, per damage kind, 5 s buckets — **hero to hero only** |
 
 Families 0–4 are the same five queries the provider's demo job runs, recomputed locally with the same schema;
-5–8 exist only in the local parse. **Not produced locally:** the provider's `players`, `damage` and `kills`
-families have no local equivalent yet.
+5–12 exist only in the local parse. **Not produced locally:** the provider's `players`, `damage` and `kills`
+families have no local equivalent as *families* — the twelve player names travel in `demo.json`, damage is the
+`12.parquet` above in a local shape, and the kill feed is `9.parquet`.
 
-Measured on one real match (`154432237`, 309 MiB, 127 662 ticks, ~43 min): 9 parquet files totalling
-**2 052 254 B** plus a 939 B `demo.json` — 2 053 193 B in the folder. Parse ~6.0 s in the Windows build, 5.5 s
-in the Linux build of the same source, peak RSS ~345 MiB (that figure is a Linux `/proc` measurement; the
-Windows build prints `peak rss n/a on this platform` because it will not report a number it cannot read).
+The `--raw` and `--raw=all` dumps go in a `raw/` folder beside those files:
 
-The output is deterministic and identical across platforms: the 10 files written by this Windows exe hash the
-same as the 10 files written by the Linux binary built from the same source (md5 of every file compared).
+| flag | files | what it is |
+|---|---|---|
+| `--raw` | `raw/observations-NNNN.parquet`, `raw/events.parquet`, `raw/event_types.json` | every observation of the entities the families read (`tick`, `class`, `idx`, `x`, `y` — 3 965 539 rows) and every event (`tick`, `type` — 62 660 rows), with a census of each event's name, id and count |
+| `--raw=all` | …plus `raw/fields-NNNN.parquet`, `raw/field_names.json` | every field of every entity of every class, one row per *change*: `tick, idx, serial, class, field, ty, comp, num, text`. 65 678 734 rows over 187 classes, and the names are the game's own dotted paths (`m_PlayerDataGlobal.m_iHealth`). `field_names.json` is the schema of the whole match, sorted, without decoding a row |
+
+`--raw=all` runs a **second, unfiltered pass** over the file, because the artifacts' pass is told which dozen classes
+to decode and a dump that claimed "everything" while showing only those would be the trap the flag exists to avoid.
+It is a change log, not a snapshot: the state at any tick is the last row per `(idx, field)` at or before it.
+
+Measured on one real match (`154432237`, 309 MiB, 127 662 ticks, ~43 min): 13 parquet files totalling
+**2 170 785 B** plus a 2 004 B `demo.json`. Parse 5.3 s, peak RSS 347 MiB on the Linux build of the same source
+(that figure is a Linux `/proc` measurement; the Windows build prints `peak rss n/a on this platform` because it
+will not report a number it cannot read). `--raw` adds 44 MB and about 2 s. `--raw=all` adds 291 MB of field rows
+and a second pass: 127 s and 490 MiB peak for the whole run.
+
+The output is deterministic and identical across platforms: the 13 files written by this Windows exe hash the
+same as the 13 files written by the Linux binary built from the same source (md5 of every file compared).
 
 ## What this does **not** do
 
@@ -111,7 +129,7 @@ answers them would close it.
 
 Verified on the machine this was built on (Linux, Wine 8.0 running the Windows exe and `cmd.exe`):
 
-- the exe on a real 309 MiB replay: 10 files, exit 0, byte-identical to the Linux build's output;
+- the exe on a real 309 MiB replay: 13 files, exit 0, byte-identical to the Linux build's output;
 - the wrapper by drag-path (argument), by double-click (no argument, one `.dem` in the folder), and its refusal
   to guess between two `.dem` files;
 - its error paths: compressed input, missing `.dem`, missing exe — each prints its message and exits 2.
@@ -135,7 +153,7 @@ line, which only appears where there is no `/proc`.
 cd companion
 CARGO_TARGET_DIR=~/.cache/poststats-target \
   cargo build --release --offline --target x86_64-pc-windows-gnu --bin localdemo
-# -> x86_64-pc-windows-gnu/release/localdemo.exe   (3 093 504 B, PE32+ console x86-64, stripped)
+# -> x86_64-pc-windows-gnu/release/localdemo.exe   (3 473 408 B, PE32+ console x86-64, stripped)
 ```
 
 Offline works because `valveprotos` — a git dependency that compiles Valve's `.proto` files with `protoc` — is
@@ -143,7 +161,7 @@ already vendored under `~/.cargo/git` with its build output cached, and `protoc`
 Measured on this machine, 2026-12-15: **1 m 10 s from an empty target directory, offline**, and 3.8 s
 incremental. Nothing in this crate needs network at build time beyond that first vendoring. The binary is *not*
 bit-reproducible across build directories — the same source built into `/tmp/coldtarget` produced the same
-3 093 504 B and a different hash — so compare behaviour, not checksums, when rebuilding.
+3 473 408 B and a different hash — so compare behaviour, not checksums, when rebuilding.
 
 The only source change made for sharing was in `companion/src/bin/localdemo.rs`: the header's `→` became `->`
 (a `cmd.exe` window at code page 437 shows the arrow as mojibake) and `peak rss` reports `n/a` instead of

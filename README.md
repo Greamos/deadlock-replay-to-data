@@ -1,7 +1,8 @@
 # deadlock-replay-to-data
 
-**One Deadlock replay file in, ten Parquet artifacts out.** Offline, no account, no server, no API key. The replay
-stays on your disk; nothing is uploaded and nothing is fetched.
+**One Deadlock replay file in, thirteen Parquet artifacts out** — and, if you ask for it, **every field of every entity
+in the match** as well. Offline, no account, no server, no API key. The replay stays on your disk; nothing is uploaded
+and nothing is fetched.
 
 This is the extractor half of a post-game map project — the half that turns a `.dem` into the tables a page or a
 notebook can read. It ships as a Windows `.exe` for people who just want the data, and as a Rust crate for people who
@@ -19,7 +20,9 @@ Or build it:
 
 ```sh
 cargo build --release --bin localdemo
-./target/release/localdemo match.dem out/     # → out/<match id>/demo.json + 0..9.parquet
+./target/release/localdemo match.dem out/                # → out/<match id>/demo.json + 0..12.parquet
+./target/release/localdemo match.dem out/ --raw          # …plus raw/: every observation and every event
+./target/release/localdemo match.dem out/ --raw=all      # …plus raw/fields-*.parquet: every field of every entity
 ```
 
 Rust 1.88+ and a C compiler (zstd builds through `cc`). The first build needs network for one git dependency
@@ -66,8 +69,8 @@ Families `0`–`4` are the same five queries the deadlock-api demo job runs, rec
 199 rows a match) and exist because a heat map wants a mean, not 68 000 dots. If you want individual troopers, use
 `5.parquet` and ignore `0`, `1`, `4`.
 
-Measured on one real match (154 432 237, 309 MiB, 127 662 ticks, 33 minutes): **121 288 rows / 2 191 142 B, 5.2 s,
-peak RSS 345 MiB.** The output is deterministic and byte-identical across platforms.
+Measured on one real match (154 432 237, 309 MiB, 127 662 ticks, 33 minutes): **118 289 rows / 2 170 785 B, 5.3 s,
+peak RSS 347 MiB.** The output is deterministic and byte-identical across platforms.
 
 ## Is it right?
 
@@ -88,11 +91,44 @@ Two traps this file encodes, worth knowing before you read a coordinate:
 2. **A structure's published position and the cables it stands beside are in different frames** in the map asset, by
    the same shift — so do not assume one correction fits every table.
 
-## Not in v0.2
+## The full dump: `--raw` and `--raw=all`
 
-- **Damage** (`k_EUserMsg_Damage`, ~62 000 events a match) — being written now; not shipped.
-- **A `--raw` export** (every decoded table as CSV/JSON, for people who want to explore rather than plot) — not
-  written. Say if you want it; the decode is already there, it is a writer.
+The artifacts answer the questions a map page asks. The dump answers the ones nobody has asked yet, which is why it is
+a flag and not the default: it is far bigger than the artifacts, and most of it is not interesting — until it is.
+
+`--raw` writes `raw/` beside the artifacts:
+
+| file | columns | what it is |
+|---|---|---|
+| `raw/observations-NNNN.parquet` | `tick, class, idx, x, y` | every observation of every entity the families read — 3 965 539 rows in 16 chunks |
+| `raw/events.parquet` | `tick, type` | every event the pass was subscribed to, tick-ordered — 62 660 rows |
+| `raw/event_types.json` | — | the census: each event by name and type id, with how often it fired |
+
+`--raw=all` adds a **second, unfiltered pass** and one table per 250 000 rows of it:
+
+| file | columns | what it is |
+|---|---|---|
+| `raw/fields-NNNN.parquet` | `tick, idx, serial, class, field, ty, comp, num, text` | every field of every entity of every class, one row per change — 65 678 734 rows in 263 chunks, 187 classes |
+| `raw/field_names.json` | — | every class and every field name seen on it, sorted: the schema of the match without decoding a row |
+
+What to know before you read one:
+
+- **A row is a change, not a tick.** An entity holds about 120 fields and most do not move in a given packet, so the
+  state at any tick is the last row per `(idx, field)` at or before it. An entity seen for the first time writes all of
+  its fields; a slot reused by a new entity (`serial` changed) starts again rather than deltaing against the corpse.
+- **`field` is the game's own dotted name** — `CBodyComponent.m_skeletonInstance.m_vecOrigin`,
+  `m_PlayerDataGlobal.m_iHealth` — resolved through the demo's serializer. Nothing is invented.
+- **`comp`** is the component of a vector (`0` for a scalar), **`num`** the value as a double, **`text`** what is not a
+  number (a string, or a 64-bit integer beyond 2^53 that a double would round), and **`ty`** names the type (a `bool`
+  is `num` 1/0).
+- **The second pass is separate on purpose.** The artifacts are built from a pass told which dozen classes to decode; a
+  dump that claimed "everything" while showing only those would be exactly the trap this flag exists to avoid.
+
+Measured on the same match: **`--raw` is 3 965 539 observations plus 62 660 events, 44 MB, about 2 s extra.** **`--raw=all`
+is 65 678 734 field rows / 291 MB over 187 classes, with 0 fields this build could not name; the whole run takes 127 s
+and peaks at 490 MiB** — it reads the 309 MiB file twice — against **5.3 s and 347 MiB** for the artifacts alone.
+Rows are Parquet with UTF8 string columns and SNAPPY compression, so `pandas.read_parquet` or `duckdb` opens them
+directly.
 
 ## Licence
 

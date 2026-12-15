@@ -63,8 +63,9 @@
 use anyhow::{Context as _, Result};
 use boon::ziplines::{ZiplineChangeKind, ZiplineHistory};
 use boon::Parser;
+use boon::FieldValue;
 use parquet::basic::Compression;
-use parquet::data_type::{DoubleType, Int64Type};
+use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int64Type};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
@@ -1234,16 +1235,23 @@ impl Sink {
                     let kind = i64::from(msg.citadel_type.unwrap_or(0));
                     let src = i64::from(msg.ability_id.unwrap_or(0));
                     let bucket = event.tick as i64 / TICK_RATE / DAMAGE_S;
-                    // Both ends are pawn entity indices, and a pawn index is not a seat — see `pawn_seat`.
-                    if let Some(slot) = msg.entindex_attacker.and_then(|i| self.pawn_seat.get(&i).copied()) {
-                        let e = self.damage.entry((bucket, slot, src, kind)).or_insert((0.0, 0.0, 0));
-                        e.0 += dmg;
-                        e.2 += 1;
-                    }
-                    if let Some(slot) = msg.entindex_victim.and_then(|i| self.pawn_seat.get(&i).copied()) {
-                        let e = self.damage.entry((bucket, slot, src, kind)).or_insert((0.0, 0.0, 0));
-                        e.1 += dmg;
-                    }
+                    /* HERO TO HERO ONLY, and that is the difference between a family and a heap of numbers.
+                       `k_EUserMsg_Damage` fires 62 048 times in this match and only 14 583 of those are hero-to-hero;
+                       the rest is heroes hitting troopers, camps and structures, and creeps hitting heroes. Keeping
+                       both ends only when BOTH resolve to a seat is what makes `dealt` and `taken` two views of one
+                       stream instead of two different totals — measured without this filter, `dealt` came out at
+                       877 918 against the document's 322 912 (+172 %), and dealt did not equal taken at all, which is
+                       the tell: one number was counting damage to creeps that no `taken` could ever match. */
+                    let dealer = msg.entindex_attacker.and_then(|i| self.pawn_seat.get(&i).copied());
+                    let victim = msg.entindex_victim.and_then(|i| self.pawn_seat.get(&i).copied());
+                    let (Some(dealer), Some(victim)) = (dealer, victim) else {
+                        continue;
+                    };
+                    let e = self.damage.entry((bucket, dealer, src, kind)).or_insert((0.0, 0.0, 0));
+                    e.0 += dmg;
+                    e.2 += 1;
+                    let e = self.damage.entry((bucket, victim, src, kind)).or_insert((0.0, 0.0, 0));
+                    e.1 += dmg;
                 }
                 HERO_KILLED => {
                     let Ok(msg) = boon_proto::proto::CCitadelUserMsgHeroKilled::decode(
@@ -1521,6 +1529,10 @@ enum Kind {
     ReqI64,
     OptI64,
     OptF64,
+    /// A UTF8 string column. Only the all-fields dump has one (`--raw=all`): the families are the provider's
+    /// numeric schema and stay byte-identical to it, so a new column type must not appear in them.
+    ReqStr,
+    OptStr,
 }
 
 struct Column {
@@ -1528,6 +1540,7 @@ struct Column {
     kind: Kind,
     floats: Vec<f64>,
     ints: Vec<i64>,
+    strs: Vec<ByteArray>,
     /// Definition levels for an optional column: 1 present, 0 null. Empty for a required one.
     def: Vec<i16>,
 }
@@ -1542,6 +1555,7 @@ impl Column {
             (Kind::OptF64, None) => self.def.push(0),
             (Kind::ReqI64, _) => unreachable!("float into an integer column"),
             (Kind::OptI64, _) => unreachable!("float into an integer column"),
+            (Kind::ReqStr, _) | (Kind::OptStr, _) => unreachable!("float into a string column"),
         }
     }
     fn push_i64(&mut self, value: Option<i64>) {
@@ -1554,6 +1568,23 @@ impl Column {
             }
             (Kind::OptI64, None) => self.def.push(0),
             (Kind::OptF64, _) => unreachable!("integer into a float column"),
+            (Kind::ReqStr, _) | (Kind::OptStr, _) => unreachable!("integer into a string column"),
+        }
+    }
+    fn push_str(&mut self, value: Option<&str>) {
+        match (self.kind, value) {
+            // A string a row does not have is a null, not an empty one: an empty `text` would read as a value the
+            // field actually held, which is the difference between "no text" and "the empty string".
+            (Kind::OptStr, Some(v)) => {
+                self.strs.push(ByteArray::from(v.as_bytes().to_vec()));
+                self.def.push(1);
+            }
+            (Kind::OptStr, None) => self.def.push(0),
+            (Kind::ReqStr, Some(v)) => self.strs.push(ByteArray::from(v.as_bytes().to_vec())),
+            (Kind::ReqStr, None) => self.strs.push(ByteArray::from(String::new().into_bytes())),
+            (Kind::ReqI64, _) | (Kind::OptI64, _) | (Kind::OptF64, _) => {
+                unreachable!("string into a numeric column")
+            }
         }
     }
 }
@@ -1576,6 +1607,7 @@ impl Table {
                     kind: *kind,
                     floats: Vec::new(),
                     ints: Vec::new(),
+                    strs: Vec::new(),
                     def: Vec::new(),
                 })
                 .collect(),
@@ -1591,11 +1623,17 @@ impl Table {
             c.push_i64(value);
         }
     }
+    fn str(&mut self, name: &str, value: Option<&str>) {
+        if let Some(c) = self.cols.iter_mut().find(|c| c.name == name) {
+            c.push_str(value);
+        }
+    }
     /// How many rows this table holds. The first column decides it, because every column is pushed once per
     /// row and the first one is always the group key.
     pub fn rows(&self) -> usize {
         match self.cols.first().map(|c| c.kind) {
             Some(Kind::OptF64) => self.cols[0].floats.len(),
+            Some(Kind::ReqStr) | Some(Kind::OptStr) => self.cols[0].strs.len(),
             Some(_) => self.cols[0].ints.len(),
             None => 0,
         }
@@ -1688,10 +1726,10 @@ const MINION: &[(&str, Kind)] = &[
 /// 3 965 539 rows, which is why they are written in [`RAW_CHUNK`]-row files as the pass runs rather than held in one
 /// table beside a parse whose peak is already 345 MiB: a `Vec` of four million rows is not something to put next to it.
 ///
-/// WHAT THIS IS NOT, because the name invites the wrong answer: it is not every property on every entity. A demo carries
-/// its entities as delta-compressed property trees with roughly 120 leaves per class, and turning that into columns
-/// means inventing a schema per class — a different product. This is every *observation the parse makes*, positions
-/// included, plus the event streams the pass already decodes.
+/// WHAT THIS IS NOT, because the name invites the wrong answer: it is not every property on every entity. This is every
+/// *observation the parse makes* of the classes the families read — positions included — plus the event streams the pass
+/// already decodes. Every property on every entity is [`RAW_FIELDS`], which `--raw=all` adds from a second, unfiltered
+/// pass; `--raw` alone stays this table because it is the one that fits in a few megabytes.
 const RAW_OBS: &[(&str, Kind)] = &[
     ("tick", Kind::ReqI64),
     ("class", Kind::ReqI64),
@@ -1705,13 +1743,67 @@ const RAW_CHUNK: usize = 250_000;
 /// have no shared field — and the census in `event_types.json` is what says which types exist and how many.
 const RAW_EVENTS: &[(&str, Kind)] = &[("tick", Kind::ReqI64), ("type", Kind::ReqI64)];
 
+/// THE ALL-FIELDS DUMP (`--raw=all`): every field of every entity, one row per field per change.
+///
+/// No per-class schema is invented here, and that is the point. `Entity::fields` is the container's decoded state — a
+/// `HashMap<u64, FieldValue>` keyed by a packed field path — and `Serializer::field_name_for_key` turns that key back
+/// into the dotted name the game's own schema uses (`CBodyComponent.m_skeletonInstance.m_vecOrigin`). So the field names
+/// in this table are Valve's, not a guess, and a class nobody has looked at yet reads the same as one the families use.
+///
+/// **One row per change, not per tick.** An entity holds roughly 120 fields and most of them did not move in a given
+/// packet, so writing the whole state every tick would be a hundred times the rows for no reader's benefit: the state at
+/// any tick is the last row per `(idx, field)` at or before it. Three consequences a reader has to know:
+///
+/// * an entity seen for the first time writes every field it carries (the first sighting has nothing to compare
+///   against), whatever tick that happens to be;
+/// * a slot reused by a new entity — `serial` changed — starts again from everything, rather than deltaing against the
+///   previous occupant of that index;
+/// * a field that returns to a value it held before writes a row for it again; this is a log of changes, not a fold.
+///
+/// `comp` is the component index inside a vector and `0` for a scalar; `num` is the value as a double; `text` carries
+/// what is not a number — a string, or a 64-bit integer beyond 2^53, which a double would silently round. `ty` names the
+/// `FieldValue` variant (`bool` is `num` 1/0) so nothing has to be inferred from a column's shape.
+const RAW_FIELDS: &[(&str, Kind)] = &[
+    ("tick", Kind::ReqI64),
+    ("idx", Kind::ReqI64),
+    ("serial", Kind::ReqI64),
+    ("class", Kind::ReqStr),
+    ("field", Kind::ReqStr),
+    ("ty", Kind::ReqStr),
+    ("comp", Kind::ReqI64),
+    ("num", Kind::OptF64),
+    ("text", Kind::OptStr),
+];
+
+/// Which dump `--raw` asked for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RawMode {
+    /// `--raw`: every observation of the classes the families read, plus the event streams.
+    Observations,
+    /// `--raw=all`: the same, plus [`RAW_FIELDS`] — every field of every entity of every class.
+    AllFields,
+}
+
 pub struct RawDump {
     dir: PathBuf,
+    mode: RawMode,
     table: Table,
     /// Every event the pass was subscribed to, as `(tick, type)`. The type id is the only part of an event that is the
     /// same shape for all of them — a purchase payload and a death payload have no field in common — so the dump keeps
     /// the id here and the census of `type -> count` beside it, in `event_types.json`.
     events: Table,
+    /// The all-fields stream. Empty for [`RawMode::Observations`], which never fills it.
+    fields: Table,
+    /// The last value written per entity slot, so a packet that re-sends what the last one did writes nothing: `slot ->
+    /// (serial, key -> value)`. The serial is the entity's generation, and a change in it empties the map because the new
+    /// occupant is not the old one.
+    prev: HashMap<i32, (u32, HashMap<u64, FieldValue>)>,
+    /// `(class id, packed key)` → the dotted name, resolved once per class field. Naming a key walks the serializer tree
+    /// and builds a `String`, which is not a thing to do per row when every tick of a match gets the same answer.
+    names: HashMap<(i32, u64), Option<Arc<str>>>,
+    /// `class` → the field names seen on it, for `field_names.json`: the schema of the whole match, without a reader
+    /// having to decode a row to find out what a class carries.
+    field_census: BTreeMap<Arc<str>, std::collections::BTreeSet<Arc<str>>>,
     /// `"<name> (#<type>)" -> how many times it fired`, for the discovery half of the dump: a stranger can read this and
     /// know what the file has before decoding a single row.
     census: BTreeMap<String, u64>,
@@ -1719,25 +1811,43 @@ pub struct RawDump {
     rows: usize,
     chunks: usize,
     bytes: u64,
+    field_rows: usize,
+    field_chunks: usize,
+    field_bytes: u64,
+    /// Field values this build could not name or could not place in a column. Counted rather than dropped in silence.
+    unnamed: u64,
     /// A write that failed mid-pass is reported at the end rather than aborting the parse: the families are the product
     /// and the dump is an extra, so a full disk must not cost the match.
     err: Option<String>,
 }
 
 impl RawDump {
-    pub fn new(dir: PathBuf) -> Result<Self> {
+    pub fn new(dir: PathBuf, mode: RawMode) -> Result<Self> {
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         Ok(Self {
             dir,
+            mode,
             table: Table::new(RAW_OBS),
             events: Table::new(RAW_EVENTS),
+            fields: Table::new(RAW_FIELDS),
+            prev: HashMap::new(),
+            names: HashMap::new(),
+            field_census: BTreeMap::new(),
             census: BTreeMap::new(),
             ev_rows: 0,
             rows: 0,
             chunks: 0,
             bytes: 0,
+            field_rows: 0,
+            field_chunks: 0,
+            field_bytes: 0,
+            unnamed: 0,
             err: None,
         })
+    }
+    /// Whether the caller has to run the second, unfiltered pass: only `--raw=all` needs every class decoded.
+    pub const fn wants_fields(&self) -> bool {
+        matches!(self.mode, RawMode::AllFields)
     }
     fn push(&mut self, tick: i64, class: usize, idx: i32, at: Option<(f64, f64)>) {
         self.table.i64("tick", Some(tick));
@@ -1758,6 +1868,227 @@ impl RawDump {
         *self.census.entry(format!("{name} (#{msg_type})")).or_insert(0) += 1;
         self.ev_rows += 1;
     }
+
+    /// One tick of the **unfiltered** pass: every entity the packet touched, every field it carries.
+    ///
+    /// This is a second pass over the file, not the same one the families are built from, because a pass is told which
+    /// classes to decode and the families' list is seven names. A dump that claimed "everything" and then showed only
+    /// those seven would be the exact trap this flag exists to avoid.
+    pub fn observe_all(&mut self, ctx: &boon::Context) {
+        let tick = ctx.tick() as i64;
+        let serializers = ctx.serializers();
+        let updated: Vec<i32> = ctx.entities().updated_indices().to_vec();
+        for idx in updated {
+            let Some(entity) = ctx.entities().get(idx) else {
+                continue;
+            };
+            self.push_fields(tick, entity, serializers);
+        }
+    }
+
+    fn push_fields(
+        &mut self,
+        tick: i64,
+        entity: &boon::Entity,
+        serializers: &boon::SerializerContainer,
+    ) {
+        let idx = entity.index;
+        // Taken out of the map for the duration of the walk so the rest of `self` (the table, the name cache) can be
+        // touched at the same time, then put back: one hash probe per entity per tick, which is nothing beside the
+        // walk itself.
+        let mut seen = match self.prev.remove(&idx) {
+            Some((serial, map)) if serial == entity.serial => map,
+            _ => HashMap::new(),
+        };
+        let class: Arc<str> = Arc::clone(&entity.class_name);
+        for (key, value) in &entity.fields {
+            if let Some(old) = seen.get(key) {
+                if same_field_value(old, value) {
+                    continue;
+                }
+            }
+            let Some(name) = self.field_name(entity.class_id, &class, *key, serializers) else {
+                // A key whose path does not resolve in this build's serializers. Dropping it is the only honest
+                // option, and it is counted so a dump that is missing rows says how many rather than leaving a reader
+                // to notice the hole.
+                self.unnamed += 1;
+                continue;
+            };
+            self.field_census
+                .entry(Arc::clone(&class))
+                .or_default()
+                .insert(Arc::clone(&name));
+            self.push_value(tick, idx, entity.serial, &class, &name, value);
+            seen.insert(*key, value.clone());
+        }
+        self.prev.insert(idx, (entity.serial, seen));
+    }
+
+    fn field_name(
+        &mut self,
+        class_id: i32,
+        class: &str,
+        key: u64,
+        serializers: &boon::SerializerContainer,
+    ) -> Option<Arc<str>> {
+        if let Some(hit) = self.names.get(&(class_id, key)) {
+            return hit.clone();
+        }
+        // `None` is cached too: a key that does not resolve will not resolve on the next tick either, and retrying it
+        // once per packet per entity is how a two-second parse becomes a two-minute one.
+        let name: Option<Arc<str>> = serializers
+            .get(class)
+            .and_then(|s| s.field_name_for_key(key))
+            .map(Arc::from);
+        self.names.insert((class_id, key), name.clone());
+        name
+    }
+
+    fn push_value(
+        &mut self,
+        tick: i64,
+        idx: i32,
+        serial: u32,
+        class: &str,
+        name: &str,
+        value: &FieldValue,
+    ) {
+        use boon::FieldValue as V;
+        match value {
+            V::Bool(v) => self.field_row(
+                tick,
+                idx,
+                serial,
+                class,
+                name,
+                "bool",
+                0,
+                Some(if *v { 1.0 } else { 0.0 }),
+                None,
+            ),
+            V::I32(v) => {
+                self.field_row(tick, idx, serial, class, name, "i32", 0, Some(*v as f64), None)
+            }
+            V::I64(v) => self.exact_int_row(tick, idx, serial, class, name, "i64", *v as i128),
+            V::U32(v) => {
+                self.field_row(tick, idx, serial, class, name, "u32", 0, Some(*v as f64), None)
+            }
+            V::U64(v) => self.exact_int_row(tick, idx, serial, class, name, "u64", *v as i128),
+            V::F32(v) => {
+                self.field_row(tick, idx, serial, class, name, "f32", 0, Some(*v as f64), None)
+            }
+            V::String(bytes) => self.field_row(
+                tick,
+                idx,
+                serial,
+                class,
+                name,
+                "string",
+                0,
+                None,
+                Some(&String::from_utf8_lossy(bytes)),
+            ),
+            V::Vector2(v) => self.vector_rows(tick, idx, serial, class, name, "vec2", v),
+            V::Vector3(v) => self.vector_rows(tick, idx, serial, class, name, "vec3", v),
+            V::Vector4(v) => self.vector_rows(tick, idx, serial, class, name, "vec4", v),
+            V::QAngle(v) => self.vector_rows(tick, idx, serial, class, name, "qangle", v),
+            V::FloatVector(v) => self.vector_rows(tick, idx, serial, class, name, "fvec", v),
+            // `FieldValue` is `#[non_exhaustive]`: a variant a later crate version adds is counted, not guessed at.
+            _ => self.unnamed += 1,
+        }
+    }
+
+    /// A 64-bit integer: as a double while that is exact, as text when it is not. `2^53 + 1` written through an `f64`
+    /// comes back as `2^53`, and a lost Steam ID reads as a real one that belongs to somebody else.
+    fn exact_int_row(
+        &mut self,
+        tick: i64,
+        idx: i32,
+        serial: u32,
+        class: &str,
+        name: &str,
+        ty: &str,
+        value: i128,
+    ) {
+        if value.abs() <= (1i128 << 53) {
+            self.field_row(tick, idx, serial, class, name, ty, 0, Some(value as f64), None);
+        } else {
+            let exact = value.to_string();
+            self.field_row(tick, idx, serial, class, name, ty, 0, None, Some(&exact));
+        }
+    }
+
+    fn vector_rows(
+        &mut self,
+        tick: i64,
+        idx: i32,
+        serial: u32,
+        class: &str,
+        name: &str,
+        ty: &str,
+        parts: &[f32],
+    ) {
+        for (i, part) in parts.iter().enumerate() {
+            self.field_row(
+                tick,
+                idx,
+                serial,
+                class,
+                name,
+                ty,
+                i as i64,
+                Some(*part as f64),
+                None,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn field_row(
+        &mut self,
+        tick: i64,
+        idx: i32,
+        serial: u32,
+        class: &str,
+        name: &str,
+        ty: &str,
+        comp: i64,
+        num: Option<f64>,
+        text: Option<&str>,
+    ) {
+        self.fields.i64("tick", Some(tick));
+        self.fields.i64("idx", Some(idx as i64));
+        self.fields.i64("serial", Some(serial as i64));
+        self.fields.str("class", Some(class));
+        self.fields.str("field", Some(name));
+        self.fields.str("ty", Some(ty));
+        self.fields.i64("comp", Some(comp));
+        self.fields.f64("num", num);
+        self.fields.str("text", text);
+        self.field_rows += 1;
+        if self.field_rows % RAW_CHUNK == 0 {
+            if let Err(e) = self.flush_fields() {
+                self.err = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    /// Chunks of the all-fields stream, SNAPPY: this is the one table whose size is a problem rather than a contract,
+    /// and a hundred million narrow rows of repeated strings is exactly what a codec is for.
+    fn flush_fields(&mut self) -> Result<()> {
+        if self.fields.rows() == 0 {
+            return Ok(());
+        }
+        let bytes = parquet_bytes_with(&self.fields, Compression::SNAPPY)?;
+        let path = self
+            .dir
+            .join(format!("fields-{:04}.parquet", self.field_chunks));
+        std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+        self.field_bytes += bytes.len() as u64;
+        self.field_chunks += 1;
+        self.fields = Table::new(RAW_FIELDS);
+        Ok(())
+    }
     fn flush(&mut self) -> Result<()> {
         if self.table.rows() == 0 {
             return Ok(());
@@ -1772,6 +2103,7 @@ impl RawDump {
     }
     pub fn finish(&mut self) -> Result<()> {
         self.flush()?;
+        self.flush_fields()?;
         if self.events.rows() > 0 {
             let bytes = parquet_bytes(&self.events)?;
             let path = self.dir.join("events.parquet");
@@ -1799,6 +2131,28 @@ impl RawDump {
             std::fs::write(&path, serde_json::to_string_pretty(&doc)?)
                 .with_context(|| format!("writing {}", path.display()))?;
         }
+        /* THE FIELD SCHEMA, WITHOUT A ROW OF IT DECODED. The all-fields stream is long and the classes in it are the
+           ones the game has, not the ones this tool reads, so the names are published beside it: `class -> [field…]`,
+           sorted. A reader can see that `CCitadelPlayerPawn` carries `m_iHealth` in this match before opening a byte
+           of parquet, which is the difference between exploring the dump and guessing at it. */
+        if !self.field_census.is_empty() {
+            let mut classes = serde_json::Map::new();
+            for (class, fields) in &self.field_census {
+                classes.insert(
+                    class.to_string(),
+                    serde_json::json!(fields.iter().map(|f| f.to_string()).collect::<Vec<_>>()),
+                );
+            }
+            let doc = serde_json::json!({
+                "note": "every field name seen on every class, sorted; the values are in fields-*.parquet",
+                "rows": self.field_rows,
+                "unnamed": self.unnamed,
+                "classes": classes,
+            });
+            let path = self.dir.join("field_names.json");
+            std::fs::write(&path, serde_json::to_string_pretty(&doc)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
         match self.err.take() {
             Some(e) => Err(anyhow::anyhow!(e)),
             None => Ok(()),
@@ -1812,6 +2166,42 @@ impl RawDump {
     }
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+    pub fn field_rows(&self) -> usize {
+        self.field_rows
+    }
+    pub fn field_chunks(&self) -> usize {
+        self.field_chunks
+    }
+    pub fn field_bytes(&self) -> u64 {
+        self.field_bytes
+    }
+    pub fn unnamed(&self) -> u64 {
+        self.unnamed
+    }
+    pub fn field_classes(&self) -> usize {
+        self.field_census.len()
+    }
+}
+
+/// Is this the same value the last row for this field carried?
+///
+/// Not `==`: a float compares NaN-unequal to itself, so a field that holds NaN — and an uninitialised velocity in a
+/// demo does — would write a row on every packet of the match. The comparisons that involve floats are by bits, which is
+/// what "the packet re-sent the same number" means. The crate has this as a private `FieldValue::same_bits`, so this is
+/// the same rule spelled out where the dump lives.
+fn same_field_value(a: &FieldValue, b: &FieldValue) -> bool {
+    use boon::FieldValue as V;
+    let bits = |a: &[f32], b: &[f32]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    };
+    match (a, b) {
+        (V::F32(x), V::F32(y)) => x.to_bits() == y.to_bits(),
+        (V::Vector2(x), V::Vector2(y)) => bits(x, y),
+        (V::Vector3(x), V::Vector3(y)) | (V::QAngle(x), V::QAngle(y)) => bits(x, y),
+        (V::Vector4(x), V::Vector4(y)) => bits(x, y),
+        (V::FloatVector(x), V::FloatVector(y)) => bits(x, y),
+        _ => a == b,
     }
 }
 
@@ -2229,21 +2619,36 @@ impl Sink {
 /// Public because a caller that wants one family (`fetch_replay`'s extractors) should not have to go through
 /// [`families`] and get five it did not ask for.
 pub fn parquet_bytes(table: &Table) -> Result<Vec<u8>> {
+    parquet_bytes_with(table, Compression::UNCOMPRESSED)
+}
+
+/// [`parquet_bytes`] with an explicit compression codec.
+///
+/// The families are always written UNCOMPRESSED, because their bytes are pinned to the provider's own artifacts and a
+/// codec change would break that comparison for no reader's benefit. The all-fields dump is the one table whose size is
+/// a problem rather than a contract — a hundred million narrow rows of mostly-repeated strings and small numbers — so it
+/// is written SNAPPY, and the file's own metadata says so.
+pub fn parquet_bytes_with(table: &Table, compression: Compression) -> Result<Vec<u8>> {
     let mut message = String::from("message demo {\n");
     for c in &table.cols {
-        let (repetition, ty) = match c.kind {
-            Kind::OptF64 => ("OPTIONAL", "DOUBLE"),
-            Kind::OptI64 => ("OPTIONAL", "INT64"),
-            Kind::ReqI64 => ("REQUIRED", "INT64"),
+        // `BINARY name (UTF8)`, not bare `BINARY`: the annotation is what makes a reader hand back a string instead of
+        // bytes, and a dump nobody can read without a cast is a dump half the audience gives up on. The annotation goes
+        // AFTER the name — the message parser reads `type name (annotation);` and rejects `type (annotation) name;`.
+        let line = match c.kind {
+            Kind::OptF64 => format!("OPTIONAL DOUBLE {}", c.name),
+            Kind::OptI64 => format!("OPTIONAL INT64 {}", c.name),
+            Kind::ReqI64 => format!("REQUIRED INT64 {}", c.name),
+            Kind::ReqStr => format!("REQUIRED BINARY {} (UTF8)", c.name),
+            Kind::OptStr => format!("OPTIONAL BINARY {} (UTF8)", c.name),
         };
-        message.push_str(&format!("  {repetition} {ty} {};\n", c.name));
+        message.push_str(&format!("  {line};\n"));
     }
     message.push('}');
 
     let schema = Arc::new(parse_message_type(&message).context("parsing the parquet schema")?);
     let props = Arc::new(
         WriterProperties::builder()
-            .set_compression(Compression::UNCOMPRESSED)
+            .set_compression(compression)
             .build(),
     );
     let mut out: Vec<u8> = Vec::new();
@@ -2267,6 +2672,14 @@ pub fn parquet_bytes(table: &Table) -> Result<Vec<u8>> {
                     }
                     Kind::ReqI64 => {
                         col.typed::<Int64Type>().write_batch(&c.ints, None, None)?;
+                    }
+                    Kind::OptStr => {
+                        col.typed::<ByteArrayType>()
+                            .write_batch(&c.strs, Some(&c.def), None)?;
+                    }
+                    Kind::ReqStr => {
+                        col.typed::<ByteArrayType>()
+                            .write_batch(&c.strs, None, None)?;
                     }
                 }
                 col.close()?;
@@ -2334,9 +2747,9 @@ pub fn parse(demo_path: &Path) -> Result<Sink> {
     parse_with(demo_path, None)
 }
 
-/// [`parse`], with the optional full-data dump. `raw_dir` is where `--raw` writes its chunks; they go out during the
-/// pass, so the extra data costs disk and not resident memory.
-pub fn parse_with(demo_path: &Path, raw_dir: Option<PathBuf>) -> Result<Sink> {
+/// [`parse`], with the optional full-data dump. The `Option`'s pair is where the dump writes its chunks and which dump
+/// was asked for; they go out during the pass, so the extra data costs disk and not resident memory.
+pub fn parse_with(demo_path: &Path, raw: Option<(PathBuf, RawMode)>) -> Result<Sink> {
     let parser = Parser::from_file(demo_path)
         .with_context(|| format!("opening {}", demo_path.display()))?;
     parser.verify().context("checking the demo's magic bytes")?;
@@ -2352,8 +2765,8 @@ pub fn parse_with(demo_path: &Path, raw_dir: Option<PathBuf>) -> Result<Sink> {
         .collect();
 
     let mut sink = Sink::default();
-    if let Some(dir) = raw_dir.clone() {
-        sink.raw = Some(RawDump::new(dir)?);
+    if let Some((dir, mode)) = raw.clone() {
+        sink.raw = Some(RawDump::new(dir, mode)?);
     }
     // One pass, entities and the event streams the families here need: a purchase, an ability change and a death are
     // user messages, not entity fields, so a pass that only decodes entities cannot see a build or a kill feed at all.
@@ -2388,6 +2801,17 @@ pub fn parse_with(demo_path: &Path, raw_dir: Option<PathBuf>) -> Result<Sink> {
     // a pass of its own — see `Sink::load_ziplines` for why that one is unavoidable.
     sink.settle_winner();
     sink.load_ziplines(&parser)?;
+    /* THE SECOND PASS, for `--raw=all` only. `run_to_end_with_event_types_filtered` is given the seven classes the
+       families read; every field of every entity needs every class, and `run_to_end` is the crate's unfiltered pass. It
+       costs a second read of the file (5.2 s on the 309 MiB match), which is the price of "everything" meaning
+       everything rather than the same seven names with more columns. */
+    if let Some(raw) = sink.raw.as_mut() {
+        if raw.wants_fields() {
+            parser
+                .run_to_end(|ctx| raw.observe_all(ctx))
+                .context("streaming the demo's ticks for the all-fields dump")?;
+        }
+    }
     if let Some(raw) = sink.raw.as_mut() {
         raw.finish()?;
     }
@@ -2423,16 +2847,16 @@ pub fn write_out(demo_path: &Path, mid: u64, dir: &Path) -> Result<(Vec<Written>
     write_out_raw(demo_path, mid, dir, None)
 }
 
-/// [`write_out`], with the optional `--raw` dump written to `raw_dir` (the caller passes `<dir>/raw`). The families are
-/// byte-identical either way; the dump is what the flag adds.
+/// [`write_out`], with the optional full-data dump written under the pair's directory (the caller passes `<dir>/raw`,
+/// with the mode the flag asked for). The families are byte-identical either way; the dump is what the flag adds.
 pub fn write_out_raw(
     demo_path: &Path,
     mid: u64,
     dir: &Path,
-    raw_dir: Option<PathBuf>,
+    raw: Option<(PathBuf, RawMode)>,
 ) -> Result<(Vec<Written>, Sink)> {
     let started = Instant::now();
-    let sink = parse_with(demo_path, raw_dir)?;
+    let sink = parse_with(demo_path, raw)?;
     let parsed_ms = started.elapsed().as_millis();
 
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -2668,5 +3092,71 @@ mod tests {
         let bytes = parquet_bytes(&t).expect("encode");
         assert!(bytes.starts_with(b"PAR1"));
         assert_eq!(&bytes[bytes.len() - 4..], b"PAR1");
+    }
+
+    /// The all-fields dump is the only table with strings in it, and three things about a string column are easy to get
+    /// wrong in a hand-written schema: the `(UTF8)` annotation (it goes after the name, and without it a reader hands
+    /// back bytes), the nulls (an absent value must not become an empty string), and a value column that is a string in
+    /// one row and a number in the next. This round-trips all three through the real writer and reads them back.
+    #[test]
+    fn a_string_column_round_trips_with_its_nulls() {
+        use parquet::basic::ConvertedType;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::record::Field;
+
+        let mut t = Table::new(RAW_FIELDS);
+        fn row(t: &mut Table, tick: i64, field: &str, ty: &str, num: Option<f64>, text: Option<&str>) {
+            t.i64("tick", Some(tick));
+            t.i64("idx", Some(7));
+            t.i64("serial", Some(1));
+            t.str("class", Some("CCitadelPlayerPawn"));
+            t.str("field", Some(field));
+            t.str("ty", Some(ty));
+            t.i64("comp", Some(0));
+            t.f64("num", num);
+            t.str("text", text);
+        }
+        row(&mut t, 64, "m_PlayerDataGlobal.m_iHealth", "i32", Some(1400.0), None);
+        row(&mut t, 128, "m_iszHeroName", "string", None, Some("Lash"));
+        assert_eq!(t.rows(), 2);
+
+        let bytes = parquet_bytes_with(&t, Compression::SNAPPY).expect("encode");
+        // Read back through a file: `SerializedFileReader` wants a `ChunkReader`, which a `File` is without another
+        // dependency for the test.
+        let path = std::env::temp_dir().join(format!("raw-fields-{}.parquet", std::process::id()));
+        std::fs::write(&path, &bytes).expect("write");
+        let reader = SerializedFileReader::new(std::fs::File::open(&path).expect("open")).expect("read");
+        let _ = std::fs::remove_file(&path);
+
+        let descr = reader.metadata().file_metadata().schema_descr();
+        assert_eq!(
+            descr.column(4).converted_type(),
+            ConvertedType::UTF8,
+            "`class` must be annotated UTF8, or a reader hands back bytes"
+        );
+        let rows: Vec<Vec<Field>> = reader
+            .get_row_iter(None)
+            .expect("row iterator")
+            .map(|r| r.expect("row").get_column_iter().map(|(_, f)| f.clone()).collect())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        // Column order is `RAW_FIELDS`: `num` is 7 and `text` is 8.
+        assert!(
+            matches!(rows[0][7], Field::Double(v) if v == 1400.0),
+            "the number did not survive: {:?}",
+            rows[0][7]
+        );
+        assert!(matches!(rows[0][8], Field::Null), "a numeric row has no text");
+        assert!(matches!(rows[1][7], Field::Null), "a string row has no number");
+        assert!(
+            matches!(&rows[1][8], Field::Str(s) if s == "Lash"),
+            "the string did not survive: {:?}",
+            rows[1][8]
+        );
+        assert!(
+            matches!(&rows[0][4], Field::Str(s) if s == "m_PlayerDataGlobal.m_iHealth"),
+            "the field name did not survive: {:?}",
+            rows[0][4]
+        );
     }
 }

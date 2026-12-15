@@ -25,12 +25,32 @@ fn peak_kib() -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
+/* `--raw` (or `--all`) writes the full-data dump beside the families: every entity observation the pass sees, in chunks,
+   under `<out>/<match>/raw/`. It is OFF by default and the default output is byte-identical without it.
+   An accepted spelling is `--raw=full`; there is no `minimal` mode yet and asking for one is an error rather than a
+   silent fallback, because a flag that quietly does something else is worse than one that says it does not exist. */
+fn wants_raw(args: &[String]) -> anyhow::Result<bool> {
+    let mut raw = false;
+    for a in args {
+        match a.as_str() {
+            "--raw" | "--all" | "--raw=full" | "--raw" => raw = true,
+            other if other.starts_with("--") => {
+                anyhow::bail!("unknown flag {other}; usage: localdemo <demo.dem> [out-dir] [--raw]")
+            }
+            _ => {}
+        }
+    }
+    Ok(raw)
+}
+
 fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args().skip(1);
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let raw = wants_raw(&argv)?;
+    let mut args = argv.iter().filter(|a| !a.starts_with("--"));
     let demo = args
         .next()
-        .ok_or_else(|| anyhow::anyhow!("usage: localdemo <demo.dem> [out-dir]"))?;
-    let out = PathBuf::from(args.next().unwrap_or_else(|| "/tmp/demonline/out".to_string()));
+        .ok_or_else(|| anyhow::anyhow!("usage: localdemo <demo.dem> [out-dir] [--raw]"))?;
+    let out = args.next().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp/demonline/out"));
     let demo = PathBuf::from(demo);
     let mid = localdemo::match_id(&demo);
     let dir = out.join(mid.to_string());
@@ -56,7 +76,8 @@ fn main() -> anyhow::Result<()> {
     );
 
     let started = Instant::now();
-    let (written, sink) = localdemo::write_out(&demo, mid, &dir)?;
+    let raw_dir = if raw { Some(dir.join("raw")) } else { None };
+    let (written, sink) = localdemo::write_out_raw(&demo, mid, &dir, raw_dir)?;
     // The index the page reads. The cache writes this document as `index.json`; a directory outside it keeps
     // the same bytes under the name the fetch path uses, `demo.json`. The replay's own names travel in it, which is
     // how a match read from a file gets its twelve names without asking the provider for anything.

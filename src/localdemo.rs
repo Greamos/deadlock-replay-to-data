@@ -70,7 +70,7 @@ use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -522,6 +522,8 @@ impl Acc {
 /// cell/camp key is the provider's `NULL` group: observations that had no position.
 #[derive(Default)]
 pub struct Sink {
+    /// The optional `--raw` dump: every observation, in chunked files. `None` for every ordinary parse.
+    pub raw: Option<RawDump>,
     creeps: BTreeMap<(i64, i64), Acc>,
     creeps_boss: BTreeMap<(i64, i64), Acc>,
     neutrals: BTreeMap<(i64, Option<i64>), Acc>,
@@ -673,6 +675,9 @@ impl Sink {
                 self.minion_sample(tick, idx, team, at);
             }
             self.record(slot, tick, team, at);
+            if let Some(raw) = self.raw.as_mut() {
+                raw.push(tick, slot, idx, at);
+            }
         }
 
         // A PVS-leave is a row in the provider's table too, and it carries no fields: the entity is gone
@@ -1086,6 +1091,14 @@ impl Sink {
     /// permutation, because a `CPlayerSlot` is handed out when a player connects. The seat therefore comes from the
     /// `userinfo` string table, which pairs each `userid` with a SteamID, and from the board's SteamID -> seat map.
     fn observe_events(&mut self, ctx: &boon::Context, events: &[boon::GameEvent]) {
+        if self.raw.is_some() {
+            let tick = ctx.tick() as i64;
+            for event in events {
+                if let Some(raw) = self.raw.as_mut() {
+                    raw.push_event(tick, event.msg_type, &event.name);
+                }
+            }
+        }
         use prost::Message as _;
         /// `k_EUserMsg_ItemPurchaseNotification`: an item bought or sold.
         const ITEM_PURCHASE: u32 = 360;
@@ -1599,6 +1612,139 @@ const MINION: &[(&str, Kind)] = &[
     ("y", Kind::OptF64),
 ];
 
+/// THE FULL-DATA DUMP (`--raw`): every entity observation the pass sees, in chunks.
+///
+/// One row per tracked entity per packet that carries it — `tick`, `class`, `idx`, `x`, `y`. On match 154432237 that is
+/// 3 965 539 rows, which is why they are written in [`RAW_CHUNK`]-row files as the pass runs rather than held in one
+/// table beside a parse whose peak is already 345 MiB: a `Vec` of four million rows is not something to put next to it.
+///
+/// WHAT THIS IS NOT, because the name invites the wrong answer: it is not every property on every entity. A demo carries
+/// its entities as delta-compressed property trees with roughly 120 leaves per class, and turning that into columns
+/// means inventing a schema per class — a different product. This is every *observation the parse makes*, positions
+/// included, plus the event streams the pass already decodes.
+const RAW_OBS: &[(&str, Kind)] = &[
+    ("tick", Kind::ReqI64),
+    ("class", Kind::ReqI64),
+    ("idx", Kind::ReqI64),
+    ("x", Kind::OptF64),
+    ("y", Kind::OptF64),
+];
+/// Rows per chunk file. 250 000 x 5 columns is a few megabytes of parquet, small enough to write during the pass.
+const RAW_CHUNK: usize = 250_000;
+/// The event stream: one row per event, `(tick, type)`. The payloads are deliberately not here — a purchase and a death
+/// have no shared field — and the census in `event_types.json` is what says which types exist and how many.
+const RAW_EVENTS: &[(&str, Kind)] = &[("tick", Kind::ReqI64), ("type", Kind::ReqI64)];
+
+pub struct RawDump {
+    dir: PathBuf,
+    table: Table,
+    /// Every event the pass was subscribed to, as `(tick, type)`. The type id is the only part of an event that is the
+    /// same shape for all of them — a purchase payload and a death payload have no field in common — so the dump keeps
+    /// the id here and the census of `type -> count` beside it, in `event_types.json`.
+    events: Table,
+    /// `"<name> (#<type>)" -> how many times it fired`, for the discovery half of the dump: a stranger can read this and
+    /// know what the file has before decoding a single row.
+    census: BTreeMap<String, u64>,
+    ev_rows: usize,
+    rows: usize,
+    chunks: usize,
+    bytes: u64,
+    /// A write that failed mid-pass is reported at the end rather than aborting the parse: the families are the product
+    /// and the dump is an extra, so a full disk must not cost the match.
+    err: Option<String>,
+}
+
+impl RawDump {
+    pub fn new(dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        Ok(Self {
+            dir,
+            table: Table::new(RAW_OBS),
+            events: Table::new(RAW_EVENTS),
+            census: BTreeMap::new(),
+            ev_rows: 0,
+            rows: 0,
+            chunks: 0,
+            bytes: 0,
+            err: None,
+        })
+    }
+    fn push(&mut self, tick: i64, class: usize, idx: i32, at: Option<(f64, f64)>) {
+        self.table.i64("tick", Some(tick));
+        self.table.i64("class", Some(class as i64));
+        self.table.i64("idx", Some(idx as i64));
+        self.table.f64("x", at.map(|p| p.0));
+        self.table.f64("y", at.map(|p| p.1));
+        self.rows += 1;
+        if self.rows % RAW_CHUNK == 0 {
+            if let Err(e) = self.flush() {
+                self.err = Some(format!("{e:#}"));
+            }
+        }
+    }
+    fn push_event(&mut self, tick: i64, msg_type: u32, name: &str) {
+        self.events.i64("tick", Some(tick));
+        self.events.i64("type", Some(msg_type as i64));
+        *self.census.entry(format!("{name} (#{msg_type})")).or_insert(0) += 1;
+        self.ev_rows += 1;
+    }
+    fn flush(&mut self) -> Result<()> {
+        if self.table.rows() == 0 {
+            return Ok(());
+        }
+        let bytes = parquet_bytes(&self.table)?;
+        let path = self.dir.join(format!("observations-{:04}.parquet", self.chunks));
+        std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+        self.bytes += bytes.len() as u64;
+        self.chunks += 1;
+        self.table = Table::new(RAW_OBS);
+        Ok(())
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        self.flush()?;
+        if self.events.rows() > 0 {
+            let bytes = parquet_bytes(&self.events)?;
+            let path = self.dir.join("events.parquet");
+            std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+            self.bytes += bytes.len() as u64;
+            self.events = Table::new(RAW_EVENTS);
+        }
+        /* THE DISCOVERY HALF. A stranger with these files should not have to know a demo's message ids to see what a
+           match contains, so the census is written beside the dump: every event name, its type id and how many times it
+           fired, most frequent first. Built with serde rather than formatted by hand — the first version produced
+           almost-JSON with stray quotes, which is exactly the kind of thing a reader would have to guess at. */
+        if !self.census.is_empty() {
+            let mut pairs: Vec<(&String, &u64)> = self.census.iter().collect();
+            pairs.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            let mut types = serde_json::Map::new();
+            for (k, v) in pairs {
+                types.insert(k.clone(), serde_json::json!(v));
+            }
+            let doc = serde_json::json!({
+                "note": "every event the pass was subscribed to, by name and type id; the tick-ordered stream is in events.parquet",
+                "events": self.ev_rows,
+                "types": types,
+            });
+            let path = self.dir.join("event_types.json");
+            std::fs::write(&path, serde_json::to_string_pretty(&doc)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        match self.err.take() {
+            Some(e) => Err(anyhow::anyhow!(e)),
+            None => Ok(()),
+        }
+    }
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+    pub fn chunks(&self) -> usize {
+        self.chunks
+    }
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
 const CELL: &[(&str, Kind)] = &[
     ("b", Kind::OptF64),
     ("team", Kind::ReqI64),
@@ -2099,6 +2245,12 @@ pub fn families_and_names(demo_path: &Path) -> Result<(Vec<(String, Vec<u8>)>, V
 /// Public for the same reason: `fetch_replay` parses once and then asks each registered extractor for its
 /// family, which is the whole point of the per-family seam below it.
 pub fn parse(demo_path: &Path) -> Result<Sink> {
+    parse_with(demo_path, None)
+}
+
+/// [`parse`], with the optional full-data dump. `raw_dir` is where `--raw` writes its chunks; they go out during the
+/// pass, so the extra data costs disk and not resident memory.
+pub fn parse_with(demo_path: &Path, raw_dir: Option<PathBuf>) -> Result<Sink> {
     let parser = Parser::from_file(demo_path)
         .with_context(|| format!("opening {}", demo_path.display()))?;
     parser.verify().context("checking the demo's magic bytes")?;
@@ -2114,6 +2266,9 @@ pub fn parse(demo_path: &Path) -> Result<Sink> {
         .collect();
 
     let mut sink = Sink::default();
+    if let Some(dir) = raw_dir.clone() {
+        sink.raw = Some(RawDump::new(dir)?);
+    }
     // One pass, entities and the event streams the families here need: a purchase, an ability change and a death are
     // user messages, not entity fields, so a pass that only decodes entities cannot see a build or a kill feed at all.
     //
@@ -2126,7 +2281,14 @@ pub fn parse(demo_path: &Path) -> Result<Sink> {
     //   assist list is the one that adds up to the document's.
     // * `346` `k_EUserMessage_GameOver`: the winner, in the message the game announces it with. One in a match, so the
     //   cost of the filter entry is one decode.
-    let events: HashSet<u32> = [360, 309, 207, 319, 346].into_iter().collect();
+    let mut event_ids: Vec<u32> = vec![360, 309, 207, 319, 346];
+    /* `--raw` widens the subscription with `k_EUserMsg_Damage` (300), which no family reads: the dump is for a reader
+       who wants to see the damage stream before anyone has decided what to do with it. Every id here is a type the pass
+       was told about; an id left out decodes to nothing at all, which is why this list is explicit rather than "all". */
+    if raw_dir.is_some() {
+        event_ids.push(300);
+    }
+    let events: HashSet<u32> = event_ids.into_iter().collect();
     parser
         .run_to_end_with_event_types_filtered(&filter, &events, |ctx, messages| {
             sink.observe(ctx);
@@ -2139,6 +2301,9 @@ pub fn parse(demo_path: &Path) -> Result<Sink> {
     // a pass of its own — see `Sink::load_ziplines` for why that one is unavoidable.
     sink.settle_winner();
     sink.load_ziplines(&parser)?;
+    if let Some(raw) = sink.raw.as_mut() {
+        raw.finish()?;
+    }
     Ok(sink)
 }
 
@@ -2168,8 +2333,19 @@ pub struct Written {
 /// the local parse is not a second layout. A caller outside the cache (the binary, a test) writes
 /// `demo_index(mid, &written)` beside them as `demo.json`.
 pub fn write_out(demo_path: &Path, mid: u64, dir: &Path) -> Result<(Vec<Written>, Sink)> {
+    write_out_raw(demo_path, mid, dir, None)
+}
+
+/// [`write_out`], with the optional `--raw` dump written to `raw_dir` (the caller passes `<dir>/raw`). The families are
+/// byte-identical either way; the dump is what the flag adds.
+pub fn write_out_raw(
+    demo_path: &Path,
+    mid: u64,
+    dir: &Path,
+    raw_dir: Option<PathBuf>,
+) -> Result<(Vec<Written>, Sink)> {
     let started = Instant::now();
-    let sink = parse(demo_path)?;
+    let sink = parse_with(demo_path, raw_dir)?;
     let parsed_ms = started.elapsed().as_millis();
 
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;

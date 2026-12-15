@@ -56,16 +56,17 @@ spelled exactly as the file spells them. That is why a match opened from these f
 | `9.parquet` | `deaths` | the kill feed: victim, killer, assisters, headshot | per death |
 | `10.parquet` | `result` | who won, and each side's score | one row per side |
 | `11.parquet` | `ziplines` | zipline node ownership over time — which lane a side held | 1 s |
+| `12.parquet` | `heroDamage` | damage dealt and taken per player, per source ability, per damage kind | 5 s |
 
 Families `0`–`4` are the same five queries the deadlock-api demo job runs, recomputed locally with the same schema.
-`5`–`11` exist only in this local parse — the provider has no route for them.
+`5`–`12` exist only in this local parse — the provider has no route for them.
 
 **On troopers:** `minions` is the accurate one — a row per body per second, straight out of the entity stream. The
 `creeps`/`creepsBoss`/`creepCells` families are aggregates of the same thing (a centroid per side per 30 s bucket,
 199 rows a match) and exist because a heat map wants a mean, not 68 000 dots. If you want individual troopers, use
 `5.parquet` and ignore `0`, `1`, `4`.
 
-Measured on one real match (154 432 237, 309 MiB, 127 662 ticks, 33 minutes): **112 367 rows / 2 129 603 B, 5.2 s,
+Measured on one real match (154 432 237, 309 MiB, 127 662 ticks, 33 minutes): **121 288 rows / 2 191 142 B, 5.2 s,
 peak RSS 345 MiB.** The output is deterministic and byte-identical across platforms.
 
 ## Is it right?

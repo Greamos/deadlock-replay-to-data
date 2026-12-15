@@ -540,6 +540,15 @@ pub struct Sink {
     /// `(tick, victim slot)` -> one death. Keyed by the **tick** and not the second so that two heroes dying inside one
     /// second stay two rows, and by the victim so the two messages that report one death land on one row instead of two.
     deaths: BTreeMap<(i64, i64), Death>,
+    /// The damage stream: `(bucket, slot, source ability, citadel type) -> (dealt, taken, events)`. `k_EUserMsg_Damage`
+    /// fires 62 048 times in a 33-minute match and only 14 583 of those are hero-to-hero, so the family is a 5 s bucket
+    /// and not an event log: a per-event table would be ~85 KB for the same information a reader wants (who hurt whom,
+    /// with what, and how much), and 62 048 rows is a quarter of the page's whole row ceiling for one match.
+    ///
+    /// One event writes TWO rows' worth of information — the dealer's `dealt` and the victim's `taken` — so a row here
+    /// means "this player, in this bucket, through this source", and `dealt + taken` per row is not a quantity, it is
+    /// two different players' totals that happen to share a source.
+    damage: BTreeMap<(i64, i64, i64, i64), (f64, f64, i64)>,
     /// Hero pawn entity index -> `player_slot`, from the controllers' own `m_hHeroPawn`/`m_hPawn`. `HeroKilled` names
     /// pawns, and a pawn index is not a seat: on match 154432237 the twelve pawns are entity indices 74, 75, 77, 78,
     /// 80, 84, 85, 86, 90, 91, 92, 95 against lobby slots 11, 9, 7, 6, 4, 1, 5, 3, 10, 2, 12, 8.
@@ -1118,6 +1127,9 @@ impl Sink {
         const LEGACY_GAME_EVENT: u32 = 207;
         /// `k_EUserMsg_HeroKilled`: the same death, in the modern message. Names hero **pawns**, not players.
         const HERO_KILLED: u32 = 319;
+        /// `k_EUserMsg_Damage`: one message per damage instance. `damage` is the amount, `citadel_type` the kind of
+        /// damage and `ability_id` the source, all of which the family keeps; `hits` is unused because a hit is not a row.
+        const DAMAGE: u32 = 300;
         /// `k_EUserMessage_GameOver` (346): the game's own announcement, `winning_team` in the wire's 2|3 numbering.
         /// Measured: exactly one in the match, at 1954 s, naming side 2 — the same side `m_pGameRules.m_iWinningTeam`
         /// flips to a second later.
@@ -1210,6 +1222,28 @@ impl Sink {
                         Some(headshot),
                         DeathSource::PlayerDeath,
                     );
+                }
+                DAMAGE => {
+                    let Ok(msg) = DamageMsg::decode(event.payload.as_slice()) else {
+                        continue;
+                    };
+                    let dmg = f64::from(msg.damage.unwrap_or(0));
+                    if dmg <= 0.0 {
+                        continue;
+                    }
+                    let kind = i64::from(msg.citadel_type.unwrap_or(0));
+                    let src = i64::from(msg.ability_id.unwrap_or(0));
+                    let bucket = event.tick as i64 / TICK_RATE / DAMAGE_S;
+                    // Both ends are pawn entity indices, and a pawn index is not a seat — see `pawn_seat`.
+                    if let Some(slot) = msg.entindex_attacker.and_then(|i| self.pawn_seat.get(&i).copied()) {
+                        let e = self.damage.entry((bucket, slot, src, kind)).or_insert((0.0, 0.0, 0));
+                        e.0 += dmg;
+                        e.2 += 1;
+                    }
+                    if let Some(slot) = msg.entindex_victim.and_then(|i| self.pawn_seat.get(&i).copied()) {
+                        let e = self.damage.entry((bucket, slot, src, kind)).or_insert((0.0, 0.0, 0));
+                        e.1 += dmg;
+                    }
                 }
                 HERO_KILLED => {
                     let Ok(msg) = boon_proto::proto::CCitadelUserMsgHeroKilled::decode(
@@ -1604,6 +1638,42 @@ const OBJECTIVE: &[(&str, Kind)] = &[
 ///
 /// `idx` is the entity index, which is what makes a minion the same minion in the next second; the page can hold
 /// a dot for its life and drop it when the entity stops appearing.
+/// `CCitadelUserMessage_Damage`, hand-written for the seven fields this family reads.
+///
+/// `boon-proto` does not generate `citadel_usermessages.proto` — its `proto.rs` holds 1 173 messages and this is not one
+/// of them — so the decode is local rather than borrowed. Field numbers are Valve's, read out of the crate's own
+/// `.proto` at `proto/citadel_usermessages.proto`: `damage = 1`, `type = 3`, `citadel_type = 4`, `entindex_victim = 6`,
+/// `entindex_attacker = 8`, `ability_id = 14`, `hits = 19`. A field added by Valve later is skipped by prost rather than
+/// breaking the parse, which is why only the ones that are read are declared.
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct DamageMsg {
+    #[prost(int32, optional, tag = "1")]
+    damage: Option<i32>,
+    #[prost(int32, optional, tag = "3")]
+    kind: Option<i32>,
+    #[prost(int32, optional, tag = "4")]
+    citadel_type: Option<i32>,
+    #[prost(int32, optional, tag = "6")]
+    entindex_victim: Option<i32>,
+    #[prost(int32, optional, tag = "8")]
+    entindex_attacker: Option<i32>,
+    #[prost(uint32, optional, tag = "14")]
+    ability_id: Option<u32>,
+    #[prost(int32, optional, tag = "19")]
+    hits: Option<i32>,
+}
+
+/// The damage family: a 5 s bucket per (player, source, kind) with both directions of the exchange.
+const HERO_DAMAGE: &[(&str, Kind)] = &[
+    ("t", Kind::ReqI64),
+    ("slot", Kind::ReqI64),
+    ("src", Kind::ReqI64),
+    ("kind", Kind::ReqI64),
+    ("dealt", Kind::OptF64),
+    ("taken", Kind::OptF64),
+    ("n", Kind::ReqI64),
+];
+const DAMAGE_S: i64 = 5;
 const MINION: &[(&str, Kind)] = &[
     ("t", Kind::ReqI64),
     ("idx", Kind::ReqI64),
@@ -1909,6 +1979,7 @@ impl Sink {
             "deaths" => self.deaths_table(),
             "result" => self.result_table(),
             "ziplines" => self.ziplines_table(),
+            "heroDamage" => self.damage_table(),
             _ => return None,
         })
     }
@@ -2115,6 +2186,19 @@ impl Sink {
     /// The five families as tables, plus `minions`, in `queries::FAMILIES` order: the index pairs artifacts by
     /// position, so the order is part of the contract. Composed from the single-family builders above, so a
     /// family's columns are written in exactly one place.
+    fn damage_table(&self) -> Table {
+        let mut t = Table::new(HERO_DAMAGE);
+        for ((b, slot, src, kind), (dealt, taken, n)) in &self.damage {
+            t.i64("t", Some(b * DAMAGE_S));
+            t.i64("slot", Some(*slot));
+            t.i64("src", Some(*src));
+            t.i64("kind", Some(*kind));
+            t.f64("dealt", Some(*dealt));
+            t.f64("taken", Some(*taken));
+            t.i64("n", Some(*n));
+        }
+        t
+    }
     fn tables(&self) -> Vec<(&'static str, Table)> {
         vec![
             ("creeps", self.creeps_table()),
@@ -2131,6 +2215,7 @@ impl Sink {
             ("deaths", self.deaths_table()),
             ("result", self.result_table()),
             ("ziplines", self.ziplines_table()),
+            ("heroDamage", self.damage_table()),
         ]
     }
 }
@@ -2218,6 +2303,7 @@ pub fn local_s_est(id: &str) -> Option<(i64, i64)> {
         // Changes, not a series: 3 985 measured on match 154432237 (334 nodes, 3 651 ownership flips), keyed by the
         // second each one happened at. 8 000 is a ceiling for a match whose lanes changed hands twice as often.
         "ziplines" => Some((1, 8_000)),
+        "heroDamage" => Some((DAMAGE_S, 12_000)),
         _ => None,
     }
 }
@@ -2285,9 +2371,10 @@ pub fn parse_with(demo_path: &Path, raw_dir: Option<PathBuf>) -> Result<Sink> {
     /* `--raw` widens the subscription with `k_EUserMsg_Damage` (300), which no family reads: the dump is for a reader
        who wants to see the damage stream before anyone has decided what to do with it. Every id here is a type the pass
        was told about; an id left out decodes to nothing at all, which is why this list is explicit rather than "all". */
-    if raw_dir.is_some() {
-        event_ids.push(300);
-    }
+    /* `300` is `k_EUserMsg_Damage`. It is subscribed ALWAYS, not only under `--raw`: the `heroDamage` family is built from
+       it, and an id left out of this set decodes to nothing at all — which arrives as an empty family rather than as an
+       error, the same trap that made `fow` look like a missing feature for a day. */
+    event_ids.push(300);
     let events: HashSet<u32> = event_ids.into_iter().collect();
     parser
         .run_to_end_with_event_types_filtered(&filter, &events, |ctx, messages| {
@@ -2525,6 +2612,12 @@ mod tests {
             // One row per ownership change: the second, the full node handle, the owner in the page's frame, the lane,
             // and the node's position in the map frame.
             ("ziplines", &["t", "node", "team", "lane", "x", "y"]),
+            // The damage stream as a 5 s bucket: who, through what, of what kind, and both directions of the exchange —
+            // `dealt` to others and `taken` from them, which is why `dealt + taken` on one row is not a quantity.
+            (
+                "heroDamage",
+                &["t", "slot", "src", "kind", "dealt", "taken", "n"],
+            ),
         ];
         let mut sink = Sink::default();
         // One group each, so `tables()` yields every family even with no replay behind it. The local-only families

@@ -419,6 +419,7 @@ fn every_registered_family_has_an_accumulator_and_an_artifact_number() {
             "fow",
             "deaths",
             "result",
+            "heroDamage",
             "ziplines"
         ],
         "the order is the artifact numbering: the provider's five, then the local-only families"

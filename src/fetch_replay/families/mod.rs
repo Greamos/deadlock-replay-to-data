@@ -54,5 +54,6 @@ families! {
     fow => Fow,
     deaths => Deaths,
     result => MatchResult,
+    damage => HeroDamage,
     ziplines => Ziplines,
 }

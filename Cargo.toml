@@ -1,0 +1,55 @@
+[package]
+name = "poststats-local"
+version = "0.1.0"
+edition = "2021"
+description = "2D-POSTSTATS Local — owns a match's data so the post-game map opens instantly and works offline"
+license = "MIT"
+
+[[bin]]
+name = "poststats-local"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+# `bzip2` and `zstd` are the two containers Valve has put under a `.meta.bz2`/`.dem.bz2` name. Matches
+# from 2026-07-20 19:00 UTC on are zstd whatever the extension says, so both are needed and the magic
+# bytes decide. Measured on this machine: all 20 bodies in Steam's httpcache are `28 b5 2f fd`.
+boon-deadlock = "0.20.0"
+# The generated protobuf types, at the exact version boon depends on, so a user message's payload can be decoded
+# here as a typed struct rather than as the Debug string `boon::decode_event_payload` returns. `replay-lab/inventory`
+# takes it the same way and for the same reason. `prost` is the decoder it uses.
+boon-proto = "0.5.11308769+6897"
+bzip2 = "0.6"
+# `parquet` reads through `bytes::Bytes` rather than `Vec<u8>`; this is the crate the tree already
+# compiles, named so `rows_of` can hand it an artifact's buffer.
+bytes = "1"
+parquet = { version = "60", default-features = false, features = ["snap", "zstd"] }
+prost = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "signal", "net"] }
+# Upstream's own protobuf definitions, taken the way upstream takes them: the crate it vendors and
+# builds from the .proto files Valve ships, pinned to a commit so a rebuild of this helper is byte-for-
+# byte the same decode as the provider's. `serde` is the feature that makes the generated types
+# `Serialize`; `gc-common` is the one that includes `citadel_gcmessages_common.proto`, where
+# `CMsgMatchMetaData` and `CMsgMatchMetaDataContents` live.
+#
+# The first build needs network: this is a git dependency on the whole deadlock-api repository (~2,600
+# files, protoc 3.x+ on PATH). After that it is in ~/.cargo/git and builds offline. Licence: the
+# repository is MIT, and the .proto files the crate vendors are released into the public domain
+# (`crates/valveprotos/license-protos.txt`).
+valveprotos = { git = "https://github.com/deadlock-api/deadlock-api", rev = "cf6760aab302d5b5302456766cc11c4dc59479fd", features = ["gc-common", "serde"] }
+zstd = "0.13"
+
+[dev-dependencies]
+# Already dependencies of the library; repeated here because an integration test links against the crate
+# and not against its dependency list, and the container test has to build the other container.
+bzip2 = "0.6"
+serde_json = "1"
+zstd = "0.13"
+
+[profile.release]
+strip = true
+lto = "thin"
